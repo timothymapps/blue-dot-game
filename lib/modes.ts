@@ -11,6 +11,12 @@ export interface ModeConfig {
   rushLife: number;
   /** A random blue dot drifts toward a red one. */
   chase: boolean;
+  /**
+   * Trick blue dots per round: they shake for the first 1/5 of their life,
+   * then a red dot sits on top of them for the 2nd and 3rd fifths.
+   * They only appear before the rush starts.
+   */
+  tricks: number;
 }
 
 export const MAX_LIVES = 3;
@@ -26,6 +32,7 @@ export const MODES: Record<Mode, ModeConfig> = {
     rushSeconds: 0,
     rushLife: 1,
     chase: false,
+    tricks: 0,
   },
   hard: {
     label: "HARD",
@@ -34,5 +41,6 @@ export const MODES: Record<Mode, ModeConfig> = {
     rushSeconds: 15,
     rushLife: 0.55,
     chase: true,
+    tricks: 2,
   },
 };
