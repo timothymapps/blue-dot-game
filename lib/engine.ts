@@ -21,8 +21,11 @@ interface Dot {
   y: number;
   size: number;
   dead: boolean;
+  /** A trick blue dot, or the red dot that covers one. Never chases or gets chased. */
+  trick: boolean;
   expiresAt: number;
-  lifeTimer: ReturnType<typeof setTimeout>;
+  /** Life timer plus any trick-phase timers; all cleared when the dot goes. */
+  timers: ReturnType<typeof setTimeout>[];
 }
 
 /** How often (ms) HARD mode tries to send a new blue dot after a red one. */
@@ -50,7 +53,24 @@ export function createEngine(field: HTMLDivElement, alarmEl: HTMLDivElement, hoo
   let lastFrame = 0;
   let lastPick = 0;
 
+  /** Elapsed-second marks at which the next spawn becomes a trick blue dot. */
+  let trickTimes: number[] = [];
+
   const inRush = () => cfg.rushSeconds > 0 && timeLeft <= cfg.rushSeconds;
+
+  /**
+   * Spread the round's trick dots over the time before the rush: one random
+   * moment in each equal slice of [3 s, rushStart - 3 s].
+   */
+  function scheduleTricks() {
+    trickTimes = [];
+    const from = 3;
+    const to = cfg.seconds - cfg.rushSeconds - 3;
+    const slice = (to - from) / Math.max(cfg.tricks, 1);
+    for (let i = 0; i < cfg.tricks; i++) {
+      trickTimes.push(Math.round(from + slice * i + Math.random() * slice * 0.8));
+    }
+  }
 
   function setScore(v: number) {
     score = v;
@@ -89,49 +109,41 @@ export function createEngine(field: HTMLDivElement, alarmEl: HTMLDivElement, hoo
 
   function retire(dot: Dot) {
     dot.dead = true;
+    dot.timers.forEach(clearTimeout);
     dots.delete(dot);
     if (dot === chaser) chaser = null;
     if (dot === target) target = null;
   }
 
-  function spawn() {
-    if (!running) return;
-    const d = difficulty();
-    const w = field.clientWidth;
-    const h = field.clientHeight;
-    const size = Math.max(54, Math.min(Math.min(w, h) * 0.145, 112));
-    const red = Math.random() < d.red;
-
+  /** Build one dot, wire up its tap and expiry, and put it on the field. */
+  function makeDot(red: boolean, x: number, y: number, size: number, life: number, trick: boolean): Dot {
     const el = document.createElement("div");
     el.className = `dot ${red ? "red" : "blue"}`;
     el.style.width = `${size}px`;
     el.style.height = `${size}px`;
     el.style.fontSize = `${size}px`;
-    const x = Math.random() * Math.max(0, w - size);
-    const y = Math.random() * Math.max(0, h - size);
     el.style.left = `${x}px`;
     el.style.top = `${y}px`;
 
-    let life = red ? d.life * 1.1 : d.life;
-    if (!red && inRush()) life *= cfg.rushLife; /* HARD: blue dots vanish faster at the end */
-
     const dot: Dot = {
-      el, red, x, y, size,
+      el, red, x, y, size, trick,
       dead: false,
       expiresAt: performance.now() + life,
-      lifeTimer: setTimeout(() => {
+      timers: [],
+    };
+    dot.timers.push(
+      setTimeout(() => {
         if (dot.dead) return;
         retire(dot);
         el.classList.add("leaving");
         setTimeout(() => el.remove(), 240);
         if (!red) streak = 0; /* missing a blue dot breaks the streak */
       }, life),
-    };
+    );
 
     el.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       if (dot.dead || !running) return;
-      clearTimeout(dot.lifeTimer);
       retire(dot);
       el.classList.add("burst");
       setTimeout(() => el.remove(), 320);
@@ -156,6 +168,48 @@ export function createEngine(field: HTMLDivElement, alarmEl: HTMLDivElement, hoo
 
     dots.add(dot);
     field.appendChild(el);
+    return dot;
+  }
+
+  /**
+   * HARD mode trick dot. Its life is split into fifths:
+   *   1st fifth      - the blue dot shakes (the warning)
+   *   2nd-3rd fifths - a red dot sits exactly on top of it
+   *   4th-5th fifths - the red dot is gone; the blue one is safe again
+   */
+  function armTrick(blue: Dot, life: number) {
+    const fifth = life / 5;
+    blue.el.classList.add("shake");
+    blue.timers.push(setTimeout(() => blue.el.classList.remove("shake"), fifth));
+    blue.timers.push(
+      setTimeout(() => {
+        if (blue.dead || !running) return;
+        const cover = makeDot(true, blue.x, blue.y, blue.size, 2 * fifth, true);
+        cover.el.classList.add("cover");
+      }, fifth),
+    );
+  }
+
+  function spawn() {
+    if (!running) return;
+    const d = difficulty();
+    const w = field.clientWidth;
+    const h = field.clientHeight;
+    const size = Math.max(54, Math.min(Math.min(w, h) * 0.145, 112));
+
+    /* a scheduled trick turns this spawn into a trick blue dot (never during the rush) */
+    const trick = trickTimes.length > 0 && elapsed >= trickTimes[0] && !inRush();
+    if (trick) trickTimes.shift();
+    const red = !trick && Math.random() < d.red;
+
+    const x = Math.random() * Math.max(0, w - size);
+    const y = Math.random() * Math.max(0, h - size);
+    let life = red ? d.life * 1.1 : d.life;
+    if (!red && inRush()) life *= cfg.rushLife; /* HARD: blue dots vanish faster at the end */
+
+    const dot = makeDot(red, x, y, size, life, trick);
+    if (trick) armTrick(dot, life);
+
     spawnTimer = setTimeout(spawn, d.gap);
   }
 
@@ -165,7 +219,7 @@ export function createEngine(field: HTMLDivElement, alarmEl: HTMLDivElement, hoo
   }
 
   function liveReds() {
-    return [...dots].filter((d) => d.red && !d.dead);
+    return [...dots].filter((d) => d.red && !d.dead && !d.trick);
   }
 
   function tick(now: number) {
@@ -175,7 +229,7 @@ export function createEngine(field: HTMLDivElement, alarmEl: HTMLDivElement, hoo
 
     if (!chaser && now - lastPick >= CHASE_PICK_EVERY) {
       lastPick = now;
-      const blues = [...dots].filter((d) => !d.red && !d.dead && d.expiresAt - now > CHASE_MIN_LIFE);
+      const blues = [...dots].filter((d) => !d.red && !d.dead && !d.trick && d.expiresAt - now > CHASE_MIN_LIFE);
       const blue = pickRandom(blues);
       const red = pickRandom(liveReds());
       if (blue && red) {
@@ -218,6 +272,7 @@ export function createEngine(field: HTMLDivElement, alarmEl: HTMLDivElement, hoo
     streak = 0;
     lives = MAX_LIVES;
     timeLeft = cfg.seconds;
+    scheduleTricks();
     setScore(0);
     hooks.onLives(lives);
     hooks.onTime(timeLeft, inRush());
@@ -242,7 +297,7 @@ export function createEngine(field: HTMLDivElement, alarmEl: HTMLDivElement, hoo
     clearTimeout(spawnTimer);
     clearInterval(clockTimer);
     cancelAnimationFrame(rafId);
-    for (const d of dots) clearTimeout(d.lifeTimer);
+    for (const d of dots) d.timers.forEach(clearTimeout);
   }
 
   function stop(timeUp: boolean) {
